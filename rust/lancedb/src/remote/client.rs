@@ -752,7 +752,8 @@ impl RestfulLanceDbClient<Sender> {
         let host = match host_override {
             Some(host_override) => {
                 validate_host_override(&host_override)?;
-                host_override
+                // Request paths start with `/`, so a trailing slash here would double it.
+                host_override.trim_end_matches('/').to_string()
             }
             None => {
                 let hostname = format!("{}.{}.api.lancedb.com", parsed_url.db_name, region);
@@ -794,7 +795,7 @@ impl RestfulLanceDbClient<Sender> {
             object_store_read_parallelism: std::env::var("LANCE_IO_THREADS")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM)
+                .unwrap_or(lance_io::storage::DEFAULT_CLOUD_IO_PARALLELISM)
                 .clamp(1, blob_request_concurrency),
             blob_location_cache: BlobLocationCache::default(),
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
@@ -3536,6 +3537,50 @@ mod tests {
                 .unwrap_or_else(|e| {
                     panic!("expected host_override={good:?} to succeed, got {e:?}")
                 });
+        }
+    }
+
+    #[test]
+    fn test_host_override_ignores_trailing_slashes() {
+        for (host_override, expected_host) in [
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+            ("http://127.0.0.1:8080//", "http://127.0.0.1:8080"),
+            (
+                "https://example.com:8443/prefix",
+                "https://example.com:8443/prefix",
+            ),
+            (
+                "https://example.com:8443/prefix/",
+                "https://example.com:8443/prefix",
+            ),
+        ] {
+            let client = RestfulLanceDbClient::<Sender>::try_new(
+                &parse_db_url("db://test").unwrap(),
+                "us-east-1",
+                Some(host_override.to_string()),
+                HeaderMap::new(),
+                ClientConfig::default(),
+                None,
+            )
+            .unwrap();
+
+            // The namespace client is built from this value too.
+            assert_eq!(client.host(), expected_host, "{host_override}");
+            for request in [
+                client.get("/v1/table/"),
+                client.head("/v1/table/"),
+                client.post("/v1/table/"),
+                client.put("/v1/table/"),
+            ] {
+                let request = request.build().unwrap();
+                assert_eq!(
+                    request.url().as_str(),
+                    format!("{expected_host}/v1/table/"),
+                    "{} {host_override}",
+                    request.method()
+                );
+            }
         }
     }
 

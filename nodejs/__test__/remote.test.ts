@@ -543,6 +543,45 @@ describe("remote connection", () => {
     },
   );
 
+  it("sends the schema when added input has no rows", async () => {
+    const schema = new Schema([new Field("id", new Int64(), true)]);
+    const writes: { path: string; schema: Schema }[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        const path = req.url ?? "";
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          // This version supports multipart writes, which no rows must not start.
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "phalanx-version": "0.6.0",
+          });
+          if (path.includes("/describe/")) {
+            const fields = [
+              { name: "id", nullable: true, type: { type: "int64" } },
+            ];
+            res.end(JSON.stringify({ version: 1, schema: { fields } }));
+            return;
+          }
+          // Arrow JS cannot read the compressed rows, only the schema.
+          const reader = RecordBatchReader.from(Buffer.concat(chunks)).open();
+          writes.push({ path, schema: reader.schema });
+          res.end(JSON.stringify({ version: 2 }));
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        await table.add([]);
+        await table.add([], { mode: "overwrite" });
+        expect(writes).toEqual([
+          { path: "/v1/table/test/insert/", schema },
+          { path: "/v1/table/test/insert/?mode=overwrite", schema },
+        ]);
+      },
+    );
+  });
+
   it("reports unsupported operations with backend-neutral errors", async () => {
     let requests = 0;
     await withMockDatabase(
@@ -835,6 +874,30 @@ describe("remote connection", () => {
       expect(queryRequests).toBe(1);
     },
   );
+
+  it("rejects indexOptions on Enterprise before submitting compaction", async () => {
+    const requests: string[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        requests.push(req.url ?? "");
+        res.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({
+            name: "items",
+            version: 1,
+            schema: { fields: [] },
+          }),
+        );
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        requests.length = 0;
+        await expect(table.optimize({ indexOptions: {} })).rejects.toThrow(
+          "only supported on LanceDB Embedded",
+        );
+        expect(requests).toEqual([]);
+      },
+    );
+  });
 
   it("rejects the external blob opt-in in mergeInsert before writing", async () => {
     const otherRequests: string[] = [];
@@ -1688,6 +1751,7 @@ describe("remote connection", () => {
     const physicalAddress = 9_007_203_549_708_297n;
     const currentRows = tableFromArrays({
       text: ["physical failure", "moved stable row", "unrelated row"],
+      toString: ["a", "b", "c"],
       ["_rowid"]: new BigUint64Array([
         physicalAddress,
         stableId,
@@ -1780,14 +1844,16 @@ describe("remote connection", () => {
             rowsFailed: 1n,
           },
         ]);
-        const rows = await table.functionErrorRows({ columns: ["text"] });
+        const rows = await table.functionErrorRows({
+          columns: ["text", "toString"],
+        });
         expect(rows.map(({ input, error }) => [input, error.column])).toEqual([
-          [{ text: "moved stable row" }, "embedding"],
-          [{ text: "physical failure" }, "embedding"],
-          [{ text: "moved stable row" }, "score"],
+          [{ text: "moved stable row", toString: "b" }, "embedding"],
+          [{ text: "physical failure", toString: "a" }, "embedding"],
+          [{ text: "moved stable row", toString: "b" }, "score"],
         ]);
         await expect(
-          table.functionErrorRows({ columns: ["text"] }),
+          table.functionErrorRows({ columns: ["text", "toString"] }),
         ).rejects.toThrow("no longer addressable");
         const history = await table.functionErrors({
           history: true,
@@ -1814,7 +1880,7 @@ describe("remote connection", () => {
     expect(queryRequests).toHaveLength(2);
     for (const request of queryRequests) {
       expect(request).toMatchObject({
-        columns: ["text", "_rowid", "_rowaddr"],
+        columns: ["text", "toString", "_rowid", "_rowaddr"],
         filter: `_rowid IN (${stableId}) OR _rowaddr IN (${physicalAddress})`,
         k: 2,
       });
@@ -4281,7 +4347,7 @@ describe("remote connection jobs surface", () => {
         1000,
         unknownFleet,
       )}}`,
-      `{"job_id":"job-wait","job_type":"refresh_column","job_state":"DONE","creation_ms":1000,"result":{},"progress":${progress(
+      `{"job_id":"job-wait","job_type":"refresh_column","job_state":"DONE","creation_ms":1000,"result":{"rows_assigned":60,"rows_failed":0,"rows_remaining":0,"source_version":7},"progress":${progress(
         60,
         0,
         0,
@@ -4408,7 +4474,7 @@ describe("remote connection jobs surface", () => {
   it("keeps a thrown progress observer from escaping wait", async () => {
     const descriptions = [
       '{"job_id":"job-throw","job_type":"refresh_column","job_state":"IN_PROGRESS","creation_ms":1000,"progress":{"rows_planned":4,"rows_computed":2}}',
-      '{"job_id":"job-throw","job_type":"refresh_column","job_state":"DONE","creation_ms":1000,"result":{}}',
+      '{"job_id":"job-throw","job_type":"refresh_column","job_state":"DONE","creation_ms":1000,"result":{"rows_assigned":4,"rows_failed":0,"rows_remaining":0,"source_version":7}}',
     ];
 
     await withMockDatabase(
@@ -4436,7 +4502,7 @@ describe("remote connection jobs surface", () => {
             job.wait(() => {
               throw new Error("observer failed");
             }),
-          ).resolves.toBeUndefined();
+          ).resolves.toMatchObject({ rowsAssigned: 4n });
           expect(warn).toHaveBeenCalled();
         } finally {
           warn.mockRestore();
@@ -4646,6 +4712,79 @@ describe("remote compaction job results", () => {
           expect(result.rowsSucceeded).toBe(12);
           expect(result.moreWork).toBe(false);
           expect(result.fragmentsRemoved).toBe(counts ? 3 : null);
+        },
+      );
+    },
+  );
+});
+
+describe("reopened refresh job typed results", () => {
+  const jobTypes = ["function_refresh", "computed_refresh", "refresh_column"];
+
+  function mockRefreshJob(jobType: string, result: unknown): RequestListener {
+    return (request, response) => {
+      if (request.url !== "/v1/jobs/describe") {
+        // Without the wait endpoint, the client falls back to describe.
+        response.writeHead(404).end();
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        `{"job_id":"refresh-1","job_type":"${jobType}","job_state":"DONE","result":${JSON.stringify(result)}}`,
+      );
+    };
+  }
+
+  test.each(jobTypes)("reopens a %s result", async (jobType) => {
+    const terminal = JSON.parse(`{
+      "rows_assigned": 392,
+      "rows_failed": 8,
+      "rows_remaining": 0,
+      "source_version": 7,
+      "published_version": 8,
+      "error_groups": [{
+        "column": "derived",
+        "error_type": "ValueError",
+        "error_message": "bad input",
+        "rows_failed": 8
+      }]
+    }`);
+    await withMockDatabase(mockRefreshJob(jobType, terminal), async (db) => {
+      const job =
+        await db.openJob<import("../lancedb").RefreshColumnJobResult>(
+          "refresh-1",
+        );
+      const result = await job.wait();
+      expect(result).toEqual({
+        rowsAssigned: 392n,
+        rowsFailed: 8n,
+        rowsRemaining: 0n,
+        sourceVersion: 7n,
+        publishedVersion: 8n,
+        errorGroups: [
+          {
+            column: "derived",
+            errorType: "ValueError",
+            errorMessage: "bad input",
+            rowsFailed: 8n,
+          },
+        ],
+        errorGroupsTruncated: false,
+      });
+      expect(await job.wait()).toEqual(result);
+      expect(job.result).toEqual(terminal);
+    });
+  });
+
+  test.each([null, {}])(
+    "rejects a missing typed outcome (%p)",
+    async (result) => {
+      await withMockDatabase(
+        mockRefreshJob("function_refresh", result),
+        async (db) => {
+          const job = await db.openJob("refresh-1");
+          await expect(job.wait()).rejects.toThrow();
+          expect(await job.status()).toBe("finished");
         },
       );
     },
